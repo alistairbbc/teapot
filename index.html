@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wireframe Teapot</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0e1116; color: #c9d1d9;
+    font-family: system-ui, sans-serif; overflow: hidden; }
+  canvas { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+  canvas.dragging { cursor: grabbing; }
+  #help { position: fixed; top: 12px; left: 12px; font-size: 14px; line-height: 1.5;
+    background: rgba(22,27,34,.85); padding: 10px 14px; border-radius: 8px;
+    transition: opacity .6s ease, visibility .6s; }
+  #help.hidden { opacity: 0; visibility: hidden; pointer-events: none; }
+  @media (prefers-reduced-motion: reduce) { #help { transition: none; } }
+  #help button { margin-top: 6px; background: #21262d; color: inherit; border: 1px solid #30363d;
+    border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  #help button:focus-visible { outline: 2px solid #58a6ff; }
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0" aria-label="Wireframe teapot. Drag to rotate, shift-drag or right-drag to move, scroll to zoom, arrow keys to rotate."></canvas>
+<div id="help">
+  <div><b>Drag</b> rotate &middot; <b>Shift/Right-drag</b> move &middot; <b>Wheel/Pinch</b> zoom</div>
+  <div>Keys: arrows rotate, WASD move, +/- zoom, ? toggle this help</div>
+  <button id="reset" type="button">Reset view</button>
+  <button id="spin" type="button" aria-pressed="false">Auto-spin</button>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  // ---------- Geometry ----------
+  // Catmull-Rom sampling through control points (arrays of numbers, any dimension)
+  function spline(pts, per) {
+    const out = [];
+    const n = pts.length;
+    for (let i = 0; i < n - 1; i++) {
+      const p0 = pts[Math.max(i - 1, 0)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(i + 2, n - 1)];
+      for (let s = 0; s < per; s++) {
+        const t = s / per, t2 = t * t, t3 = t2 * t;
+        out.push(p1.map((_, k) => 0.5 * (2 * p1[k] + (-p0[k] + p2[k]) * t +
+          (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t2 +
+          (-p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k]) * t3)));
+      }
+    }
+    out.push(pts[n - 1].slice());
+    return out;
+  }
+
+  const lines = []; // each: array of [x,y,z]
+
+  function revolve(profile, meridians, ringEvery) {
+    const prof = spline(profile, 6); // [r, y]
+    const seg = 48;
+    // rings
+    prof.forEach((p, i) => {
+      if (i % ringEvery !== 0 || p[0] < 0.02) return;
+      const ring = [];
+      for (let a = 0; a <= seg; a++) {
+        const th = a / seg * Math.PI * 2;
+        ring.push([p[0] * Math.cos(th), p[1], p[0] * Math.sin(th)]);
+      }
+      lines.push(ring);
+    });
+    // meridians
+    for (let m = 0; m < meridians; m++) {
+      const th = m / meridians * Math.PI * 2;
+      lines.push(prof.map(p => [p[0] * Math.cos(th), p[1], p[0] * Math.sin(th)]));
+    }
+  }
+
+  // Body and lid (r, y)
+  revolve([[0,-1],[0.7,-1],[1.0,-0.85],[1.2,-0.4],[1.25,0.1],[1.12,0.6],[0.85,0.85],[0.62,0.9]], 24, 3);
+  revolve([[0.62,0.9],[0.55,1.0],[0.32,1.12],[0.1,1.2],[0.12,1.3],[0.22,1.42],[0.1,1.52],[0,1.55]], 24, 2);
+
+  // Swept tube along an x-y plane centerline with varying radius
+  function tube(center, r0, r1, sides, ringEvery) {
+    const c = spline(center, 8);
+    const rings = [];
+    c.forEach((p, i) => {
+      const a = c[Math.max(i - 1, 0)], b = c[Math.min(i + 1, c.length - 1)];
+      let tx = b[0] - a[0], ty = b[1] - a[1];
+      const l = Math.hypot(tx, ty) || 1; tx /= l; ty /= l;
+      const nx = -ty, ny = tx; // in-plane normal; other axis is z
+      const r = r0 + (r1 - r0) * i / (c.length - 1);
+      const ring = [];
+      for (let s = 0; s <= sides; s++) {
+        const th = s / sides * Math.PI * 2, cs = Math.cos(th) * r, sn = Math.sin(th) * r;
+        ring.push([p[0] + nx * cs, p[1] + ny * cs, sn]);
+      }
+      rings.push(ring);
+    });
+    rings.forEach((ring, i) => { if (i % ringEvery === 0 || i === rings.length - 1) lines.push(ring); });
+    for (let s = 0; s < sides; s++) lines.push(rings.map(r => r[s]));
+  }
+
+  // Spout (base on body to tip) and handle
+  tube([[1.1,-0.55],[1.6,-0.5],[2.0,-0.05],[2.2,0.5],[2.45,0.8]], 0.32, 0.12, 10, 2);
+  tube([[-1.15,0.55],[-1.8,0.65],[-2.15,0.1],[-1.9,-0.45],[-1.2,-0.6]], 0.13, 0.13, 8, 2);
+
+  // ---------- View state ----------
+  const home = { yaw: -0.6, pitch: 0.35, zoom: 1, px: 0, py: 0 };
+  let view = { ...home };
+  let spinning = false;
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = innerWidth * dpr;
+    canvas.height = innerHeight * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // ---------- Rendering ----------
+  function draw() {
+    const w = innerWidth, h = innerHeight;
+    ctx.clearRect(0, 0, w, h);
+    const cy = Math.cos(view.yaw), sy = Math.sin(view.yaw);
+    const cp = Math.cos(view.pitch), sp = Math.sin(view.pitch);
+    const scale = Math.min(w, h) * 0.17 * view.zoom;
+    const camDist = 9;
+    const cx0 = w / 2 + view.px, cy0 = h / 2 + view.py;
+    const ox = 0.1, oy = -0.25; // roughly center model
+
+    ctx.lineWidth = 1;
+    for (const line of lines) {
+      let prev = null;
+      for (const p of line) {
+        // yaw around Y, then pitch around X
+        const x = p[0] - ox, y = p[1] - oy, z = p[2];
+        const x1 = x * cy + z * sy, z1 = -x * sy + z * cy;
+        const y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
+        const f = camDist / (camDist - z2);
+        const pt = [cx0 + x1 * scale * f, cy0 - y2 * scale * f, z2];
+        if (prev) {
+          const depth = (prev[2] + pt[2]) / 2; // -2.5..2.5 roughly
+          const a = Math.min(1, Math.max(0.15, 0.6 + depth * 0.22));
+          ctx.strokeStyle = `rgba(88,224,200,${a.toFixed(2)})`;
+          ctx.beginPath();
+          ctx.moveTo(prev[0], prev[1]);
+          ctx.lineTo(pt[0], pt[1]);
+          ctx.stroke();
+        }
+        prev = pt;
+      }
+    }
+  }
+
+  function frame() {
+    if (spinning && !drag) view.yaw += 0.008;
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  // ---------- Interaction ----------
+  let drag = null;
+  const pointers = new Map();
+  let pinchDist = 0;
+  const clampZoom = z => Math.min(6, Math.max(0.3, z));
+
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  canvas.addEventListener('pointerdown', e => {
+    canvas.setPointerCapture(e.pointerId);
+    pointers.set(e.pointerId, e);
+    canvas.classList.add('dragging');
+    drag = { x: e.clientX, y: e.clientY, pan: e.shiftKey || e.button === 2 || e.button === 1 };
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      pinchDist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+    }
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, e);
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      if (pinchDist) view.zoom = clampZoom(view.zoom * d / pinchDist);
+      pinchDist = d;
+      return;
+    }
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    drag.x = e.clientX; drag.y = e.clientY;
+    if (drag.pan) { view.px += dx; view.py += dy; }
+    else {
+      view.yaw += dx * 0.01;
+      view.pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, view.pitch + dy * 0.01));
+    }
+  });
+  const end = e => {
+    pointers.delete(e.pointerId);
+    pinchDist = 0;
+    if (pointers.size === 0) { drag = null; canvas.classList.remove('dragging'); }
+  };
+  canvas.addEventListener('pointerup', end);
+  canvas.addEventListener('pointercancel', end);
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    view.zoom = clampZoom(view.zoom * Math.exp(-e.deltaY * 0.001));
+  }, { passive: false });
+
+  canvas.addEventListener('keydown', e => {
+    const step = 0.08, mv = 20;
+    const k = e.key;
+    if (k === 'ArrowLeft') view.yaw -= step;
+    else if (k === 'ArrowRight') view.yaw += step;
+    else if (k === 'ArrowUp') view.pitch = Math.max(-Math.PI / 2, view.pitch - step);
+    else if (k === 'ArrowDown') view.pitch = Math.min(Math.PI / 2, view.pitch + step);
+    else if (k === 'a' || k === 'A') view.px -= mv;
+    else if (k === 'd' || k === 'D') view.px += mv;
+    else if (k === 'w' || k === 'W') view.py -= mv;
+    else if (k === 's' || k === 'S') view.py += mv;
+    else if (k === '+' || k === '=') view.zoom = clampZoom(view.zoom * 1.1);
+    else if (k === '-') view.zoom = clampZoom(view.zoom / 1.1);
+    else return;
+    e.preventDefault();
+  });
+
+  document.getElementById('reset').addEventListener('click', () => { view = { ...home }; });
+  const spinBtn = document.getElementById('spin');
+  spinBtn.addEventListener('click', () => {
+    spinning = !spinning;
+    spinBtn.setAttribute('aria-pressed', spinning);
+  });
+
+  // ---------- Help panel: fades after 10s, "?" toggles ----------
+  const help = document.getElementById('help');
+  let helpTimer = null;
+  function setHelp(show) {
+    clearTimeout(helpTimer);
+    help.classList.toggle('hidden', !show);
+    help.setAttribute('aria-hidden', String(!show));
+    if (show) helpTimer = setTimeout(() => setHelp(false), 10000);
+  }
+  addEventListener('keydown', e => {
+    if (e.key === '?') { e.preventDefault(); setHelp(help.classList.contains('hidden')); }
+  });
+  setHelp(true);
+
+  canvas.focus();
+  frame();
+})();
+</script>
+</body>
+</html>
